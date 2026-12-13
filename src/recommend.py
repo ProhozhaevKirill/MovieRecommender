@@ -1,6 +1,7 @@
 ﻿from pathlib import Path
 from zipfile import ZipFile
 import argparse
+import ast
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -10,11 +11,12 @@ ROOT = Path(__file__).resolve().parents[1] / "data"
 MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 
-def save_results(result):
-    result.to_csv(ROOT / "recommendations.csv", index=False, encoding="utf-8-sig")
-    top = result.loc[result.status.eq("ranked") & result.vote_count.ge(100)].head(20)
+def save_results(result, full=False):
+    suffix = "_full" if full else ""
+    result.to_csv(ROOT / f"recommendations{suffix}.csv", index=False, encoding="utf-8-sig")
+    top = result.loc[result.status.eq("ranked") & result.vote_count.ge(1 if full else 100)].head(20)
     top[["title", "genres", "score", "vote_average", "vote_count", "tmdbId"]].to_csv(
-        ROOT / "top20.csv", index=False, encoding="utf-8-sig")
+        ROOT / f"top20{suffix}.csv", index=False, encoding="utf-8-sig")
     print(top[["title", "score", "vote_count"]])
 
 
@@ -24,6 +26,7 @@ def main():
     parser.add_argument("metadata", type=Path, nargs="?", default=ROOT / "movielens_metadata.csv.gz",
                         help="TMDB movies_metadata.csv or its zip")
     parser.add_argument("--watched", type=Path, default=next(ROOT.glob("letterboxd-*/watched.csv"), None))
+    parser.add_argument("--full", action="store_true", help="Include movies_metadata.zip and allow all positive vote counts")
     args = parser.parse_args()
     rated = pd.read_csv(ROOT / "rated_movies.csv")
     train = rated.dropna(subset=["tmdb_average_rating", "letterboxd_user_rating"])
@@ -31,7 +34,22 @@ def main():
         movies = pd.read_csv(archive.open("ml-latest-small/movies.csv"))
         links = pd.read_csv(archive.open("ml-latest-small/links.csv"))
     catalog = movies.merge(links, how="left", on="movieId")
-    data = pd.read_csv(args.metadata, usecols=["id", "overview", "vote_average", "vote_count"])
+    fields = ["id", "overview", "vote_average", "vote_count"]
+    data = pd.read_csv(args.metadata, usecols=fields)
+    if args.full:
+        catalog = catalog.loc[catalog.tmdbId.isna() | ~catalog.tmdbId.duplicated()]
+        extra = pd.read_csv(ROOT / "movies_metadata.zip", low_memory=False,
+                            usecols=fields + ["title", "release_date", "genres", "imdb_id"])
+        extra["id"] = pd.to_numeric(extra.id, errors="coerce")
+        extra = extra.dropna(subset=["id", "title"]).drop_duplicates("id")
+        data = pd.concat([data, extra[fields]], ignore_index=True)
+        extra = extra.loc[~extra.id.isin(catalog.tmdbId)].copy()
+        year = extra.release_date.str.extract(r"^(\d{4})", expand=False)
+        extra["title"] += (" (" + year + ")").fillna("")
+        extra["genres"] = extra.genres.map(lambda s: "|".join(g["name"] for g in ast.literal_eval(s)))
+        extra["tmdbId"] = extra.id
+        extra["imdbId"] = pd.to_numeric(extra.imdb_id.str.removeprefix("tt"), errors="coerce")
+        catalog = pd.concat([catalog, extra[["title", "genres", "tmdbId", "imdbId"]]], ignore_index=True)
     for col in ["id", "vote_average", "vote_count"]:
         data[col] = pd.to_numeric(data[col], errors="coerce")
     data = data.dropna(subset=["id"]).drop_duplicates("id")
@@ -62,7 +80,7 @@ def main():
         catalog.loc[batch.index, "score"] = model.predict_proba(features)[:, 1]
         print(start + len(batch), flush=True)
     result = catalog.sort_values("score", ascending=False, kind="stable")
-    save_results(result)
+    save_results(result, args.full)
 
 
 if __name__ == "__main__":
